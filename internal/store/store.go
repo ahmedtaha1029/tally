@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ahmedtaha1029/tally/internal/ledger"
 )
 
 var ErrAccountNotFound = errors.New("account not found")
-
+var ErrInsufficientFunds = errors.New("insufficient funds")
 var ErrInvalidAccount = errors.New("account does not exist or does not match the transaction currency")
 
 func isForeignKeyViolation(err error) bool {
@@ -27,11 +28,11 @@ func New(db *sql.DB) *Store {
 	return &Store{db: db}
 }
 
-func (s *Store) CreateAccount(ctx context.Context, name, currency string) (string, error) {
+func (s *Store) CreateAccount(ctx context.Context, name, currency string, allowNegative bool) (string, error) {
 	var id string
 	err := s.db.QueryRowContext(ctx,
-		`INSERT INTO accounts (name, currency) VALUES ($1, $2) RETURNING id`,
-		name, currency,
+		`INSERT INTO accounts (name, currency, allow_negative) VALUES ($1, $2, $3) RETURNING id`,
+		name, currency, allowNegative,
 	).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("create account: %w", err)
@@ -49,6 +50,10 @@ func (s *Store) PostTransaction(ctx context.Context, txn ledger.Transaction) (st
 		return "", fmt.Errorf("begin transaction: %w", err)
 	}
 	defer dbTx.Rollback()
+	
+	if err := lockAndCheckFunds(ctx, dbTx, txn); err != nil {
+		return "", err
+	}
 
 	var txnID string
 	err = dbTx.QueryRowContext(ctx,
@@ -96,4 +101,57 @@ func (s *Store) GetBalance(ctx context.Context, accountID string) (int64, error)
 		return 0, fmt.Errorf("get balance: %w", err)
 	}
 	return balance, nil
+}
+
+// lockAndCheckFunds locks every account the transaction touches, then rejects
+// the transaction if it would overdraw an account that doesn't allow negatives.
+func lockAndCheckFunds(ctx context.Context, dbTx *sql.Tx, txn ledger.Transaction) error {
+	// Net change per account, using the balance convention: credits +, debits -.
+	changes := make(map[string]int64)
+	for _, e := range txn.Entries {
+		if e.Direction == ledger.Credit {
+			changes[e.AccountID] += e.Amount
+		} else {
+			changes[e.AccountID] -= e.Amount
+		}
+	}
+
+	// Lock in sorted order so two opposite transfers can't deadlock.
+	ids := make([]string, 0, len(changes))
+	for id := range changes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		var allowNegative bool
+		err := dbTx.QueryRowContext(ctx,
+			`SELECT allow_negative FROM accounts WHERE id = $1 FOR UPDATE`, id,
+		).Scan(&allowNegative)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("account %s: %w", id, ErrInvalidAccount)
+		}
+		if err != nil {
+			return fmt.Errorf("lock account %s: %w", id, err)
+		}
+
+		change := changes[id]
+		if allowNegative || change >= 0 {
+			continue // nothing to check
+		}
+
+		// A separate statement, AFTER the lock, so it sees every committed entry.
+		var balance int64
+		err = dbTx.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END), 0)::bigint
+			FROM entries WHERE account_id = $1`, id,
+		).Scan(&balance)
+		if err != nil {
+			return fmt.Errorf("read balance of %s: %w", id, err)
+		}
+		if balance+change < 0 {
+			return fmt.Errorf("account %s: %w", id, ErrInsufficientFunds)
+		}
+	}
+	return nil
 }

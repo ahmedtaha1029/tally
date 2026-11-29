@@ -15,7 +15,7 @@ import (
 // Store is what the API needs from the storage layer.
 // *store.Store satisfies it automatically.
 type Store interface {
-	CreateAccount(ctx context.Context, name, currency string) (string, error)
+	CreateAccount(ctx context.Context, name, currency string, allowNegative bool) (string, error)
 	PostTransaction(ctx context.Context, txn ledger.Transaction) (string, error)
 	GetBalance(ctx context.Context, accountID string) (int64, error)
 }
@@ -44,8 +44,9 @@ var (
 // Request and response shapes. These are separate from the domain types
 // so the ledger package never needs to know about JSON.
 type createAccountRequest struct {
-	Name     string `json:"name"`
-	Currency string `json:"currency"`
+	Name          string `json:"name"`
+	Currency      string `json:"currency"`
+	AllowNegative bool   `json:"allow_negative"`
 }
 
 type entryRequest struct {
@@ -83,7 +84,7 @@ func (a *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := a.store.CreateAccount(r.Context(), req.Name, req.Currency)
+	id, err := a.store.CreateAccount(r.Context(), req.Name, req.Currency, req.AllowNegative)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -172,6 +173,8 @@ func handleError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "an account does not exist or its currency does not match the transaction")
 	case isValidationError(err):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrInsufficientFunds):
+		writeError(w, http.StatusUnprocessableEntity, "insufficient funds")
 	default:
 		// Never leak internal details to the client; log them instead.
 		log.Printf("internal error: %v", err)
