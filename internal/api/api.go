@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 
@@ -86,7 +86,7 @@ func (a *API) createAccount(w http.ResponseWriter, r *http.Request) {
 
 	id, err := a.store.CreateAccount(r.Context(), req.Name, req.Currency, req.AllowNegative)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, idResponse{ID: id})
@@ -132,7 +132,7 @@ func (a *API) postTransaction(w http.ResponseWriter, r *http.Request) {
 
 	id, replayed, err := a.store.PostTransaction(r.Context(), key, txn)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	if replayed {
@@ -150,7 +150,7 @@ func (a *API) getBalance(w http.ResponseWriter, r *http.Request) {
 
 	balance, err := a.store.GetBalance(r.Context(), id)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, balanceResponse{AccountID: id, Balance: balance})
@@ -175,7 +175,7 @@ func isValidationError(err error) bool {
 	return false
 }
 
-func handleError(w http.ResponseWriter, err error) {
+func handleError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, store.ErrAccountNotFound):
 		writeError(w, http.StatusNotFound, "account not found")
@@ -189,7 +189,7 @@ func handleError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "Idempotency-Key was already used with a different request")
 	default:
 		// Never leak internal details to the client; log them instead.
-		log.Printf("internal error: %v", err)
+		loggerFrom(r.Context()).Error("internal error", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
 }
@@ -215,7 +215,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("write response: %v", err)
+		slog.Error("write response", "err", err)
 	}
 }
 
