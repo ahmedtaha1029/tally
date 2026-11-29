@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,15 +16,29 @@ import (
 	"github.com/ahmedtaha1029/tally/internal/store"
 )
 
+func newLogger() *slog.Logger {
+	var level slog.Level                                    // the zero value is Info
+	_ = level.UnmarshalText([]byte(os.Getenv("LOG_LEVEL"))) // "debug", "warn", "error"; bad values are ignored
+	opts := &slog.HandlerOptions{Level: level}
+
+	if os.Getenv("LOG_FORMAT") == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+}
+
 func main() {
+	slog.SetDefault(newLogger())
+
 	conf := config.LoadConfig()
 	conn, err := db.ConnectDb(conf.DBDSN)
 	if err != nil {
-		log.Fatalf("Failed to connect to db: %v", err)
+		slog.Error("failed to connect to db", "err", err)
+		os.Exit(1)
 	}
 	defer conn.Close()
 
-	handler := api.New(store.New(conn)).Routes()
+	handler := api.RequestLogger(api.New(store.New(conn)).Routes())
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -37,23 +51,23 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	// ctx is cancelled when the user presses Ctrl+C (or the OS asks us to stop).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		log.Printf("listening on %s", srv.Addr)
+		slog.Info("listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("server error: %v", err)
+			slog.Error("server error", "err", err)
+			os.Exit(1)
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("shutting down...")
+	slog.Info("shutting down")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown error: %v", err)
+		slog.Error("shutdown error", "err", err)
 	}
 }
