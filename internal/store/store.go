@@ -6,10 +6,18 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ahmedtaha1029/tally/internal/ledger"
 )
 
 var ErrAccountNotFound = errors.New("account not found")
+
+var ErrInvalidAccount = errors.New("account does not exist or does not match the transaction currency")
+
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
 
 type Store struct {
 	db *sql.DB
@@ -57,6 +65,9 @@ func (s *Store) PostTransaction(ctx context.Context, txn ledger.Transaction) (st
 			 VALUES ($1, $2, $3, $4, $5)`,
 			txnID, e.AccountID, string(e.Direction), e.Amount, txn.Currency,
 		); err != nil {
+			if isForeignKeyViolation(err) {
+				return "", fmt.Errorf("insert entry %d: %w", i, ErrInvalidAccount)
+			}
 			return "", fmt.Errorf("insert entry %d: %w", i, err)
 		}
 	}
