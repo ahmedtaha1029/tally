@@ -16,7 +16,7 @@ import (
 // *store.Store satisfies it automatically.
 type Store interface {
 	CreateAccount(ctx context.Context, name, currency string, allowNegative bool) (string, error)
-	PostTransaction(ctx context.Context, txn ledger.Transaction) (string, error)
+	PostTransaction(ctx context.Context, key string, txn ledger.Transaction) (id string, replayed bool, err error)
 	GetBalance(ctx context.Context, accountID string) (int64, error)
 }
 
@@ -94,6 +94,13 @@ func (a *API) createAccount(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) postTransaction(w http.ResponseWriter, r *http.Request) {
 	var req postTransactionRequest
+	key := r.Header.Get("Idempotency-Key")
+
+	if key == "" || len(key) > 255 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key header is required and must be at most 255 bytes")
+		return
+	}
+
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -123,10 +130,13 @@ func (a *API) postTransaction(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	id, err := a.store.PostTransaction(r.Context(), txn)
+	id, replayed, err := a.store.PostTransaction(r.Context(), key, txn)
 	if err != nil {
 		handleError(w, err)
 		return
+	}
+	if replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
 	}
 	writeJSON(w, http.StatusCreated, idResponse{ID: id})
 }
@@ -175,6 +185,8 @@ func handleError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrInsufficientFunds):
 		writeError(w, http.StatusUnprocessableEntity, "insufficient funds")
+	case errors.Is(err, store.ErrIdempotencyKeyReused):
+		writeError(w, http.StatusUnprocessableEntity, "Idempotency-Key was already used with a different request")
 	default:
 		// Never leak internal details to the client; log them instead.
 		log.Printf("internal error: %v", err)

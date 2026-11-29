@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ahmedtaha1029/tally/internal/ledger"
@@ -14,6 +17,7 @@ import (
 var ErrAccountNotFound = errors.New("account not found")
 var ErrInsufficientFunds = errors.New("insufficient funds")
 var ErrInvalidAccount = errors.New("account does not exist or does not match the transaction currency")
+var ErrIdempotencyKeyReused = errors.New("idempotency key was already used with a different request")
 
 func isForeignKeyViolation(err error) bool {
 	var pgErr *pgconn.PgError
@@ -40,28 +44,54 @@ func (s *Store) CreateAccount(ctx context.Context, name, currency string, allowN
 	return id, nil
 }
 
-func (s *Store) PostTransaction(ctx context.Context, txn ledger.Transaction) (string, error) {
+func (s *Store) PostTransaction(ctx context.Context, key string, txn ledger.Transaction) (string, bool, error) {
 	if err := txn.Validate(); err != nil {
-		return "", err
+		return "", false, err
+	}
+	hash, err := hashTransaction(txn)
+	if err != nil {
+		return "", false, fmt.Errorf("hash transaction: %w", err)
 	}
 
 	dbTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", fmt.Errorf("begin transaction: %w", err)
+		return "", false, fmt.Errorf("begin transaction: %w", err)
 	}
 	defer dbTx.Rollback()
-	
-	if err := lockAndCheckFunds(ctx, dbTx, txn); err != nil {
-		return "", err
+
+	// 1. Claim the key FIRST. If another request is claiming the same key right
+	// now, this INSERT waits until that request commits or rolls back.
+	res, err := dbTx.ExecContext(ctx,
+		`INSERT INTO idempotency_keys (idempotency_key, request_hash)
+		 VALUES ($1, $2)
+		 ON CONFLICT (idempotency_key) DO NOTHING`,
+		key, hash,
+	)
+	if err != nil {
+		return "", false, fmt.Errorf("claim idempotency key: %w", err)
+	}
+	claimed, err := res.RowsAffected()
+	if err != nil {
+		return "", false, fmt.Errorf("claim idempotency key: %w", err)
+	}
+	if claimed == 0 {
+		// The key already exists: this is a retry (or a misuse).
+		return replayStored(ctx, dbTx, key, hash)
 	}
 
+	// 2. A new key: lock the accounts and check funds, as before.
+	if err := lockAndCheckFunds(ctx, dbTx, txn); err != nil {
+		return "", false, err
+	}
+
+	// 3. Insert the transaction and its entries.
 	var txnID string
 	err = dbTx.QueryRowContext(ctx,
 		`INSERT INTO transactions (description, currency) VALUES ($1, $2) RETURNING id`,
 		txn.Description, txn.Currency,
 	).Scan(&txnID)
 	if err != nil {
-		return "", fmt.Errorf("insert transaction: %w", err)
+		return "", false, fmt.Errorf("insert transaction: %w", err)
 	}
 
 	for i, e := range txn.Entries {
@@ -71,16 +101,24 @@ func (s *Store) PostTransaction(ctx context.Context, txn ledger.Transaction) (st
 			txnID, e.AccountID, string(e.Direction), e.Amount, txn.Currency,
 		); err != nil {
 			if isForeignKeyViolation(err) {
-				return "", fmt.Errorf("insert entry %d: %w", i, ErrInvalidAccount)
+				return "", false, fmt.Errorf("insert entry %d: %w", i, ErrInvalidAccount)
 			}
-			return "", fmt.Errorf("insert entry %d: %w", i, err)
+			return "", false, fmt.Errorf("insert entry %d: %w", i, err)
 		}
 	}
 
-	if err := dbTx.Commit(); err != nil {
-		return "", fmt.Errorf("commit: %w", err)
+	// 4. Remember which transaction this key produced.
+	if _, err := dbTx.ExecContext(ctx,
+		`UPDATE idempotency_keys SET transaction_id = $1 WHERE idempotency_key = $2`,
+		txnID, key,
+	); err != nil {
+		return "", false, fmt.Errorf("save idempotency key: %w", err)
 	}
-	return txnID, nil
+
+	if err := dbTx.Commit(); err != nil {
+		return "", false, fmt.Errorf("commit: %w", err)
+	}
+	return txnID, false, nil
 }
 
 // GetBalance returns credits minus debits for the account, in minor units.
@@ -154,4 +192,35 @@ func lockAndCheckFunds(ctx context.Context, dbTx *sql.Tx, txn ledger.Transaction
 		}
 	}
 	return nil
+}
+
+// hashTransaction fingerprints a request. The same transaction content always
+// gives the same hash, no matter how the original JSON was spaced or ordered.
+func hashTransaction(txn ledger.Transaction) (string, error) {
+	b, err := json.Marshal(txn)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// replayStored handles a key that already exists: it either returns the
+// original transaction id or rejects a key reused for a different request.
+func replayStored(ctx context.Context, dbTx *sql.Tx, key, hash string) (string, bool, error) {
+	var storedHash string
+	var txnID sql.NullString
+	err := dbTx.QueryRowContext(ctx,
+		`SELECT request_hash, transaction_id FROM idempotency_keys WHERE idempotency_key = $1`, key,
+	).Scan(&storedHash, &txnID)
+	if err != nil {
+		return "", false, fmt.Errorf("read idempotency key: %w", err)
+	}
+	if storedHash != hash {
+		return "", false, ErrIdempotencyKeyReused
+	}
+	if !txnID.Valid {
+		return "", false, errors.New("idempotency key has no transaction")
+	}
+	return txnID.String, true, nil
 }
